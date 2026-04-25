@@ -1,0 +1,230 @@
+{
+  "name": "Nómadas del Pirineo - Booking Confirmation",
+  "nodes": [
+    {
+      "id": "11111111-0001-0001-0001-000000000001",
+      "name": "Gmail - Watch Inbox",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1,
+      "position": [240, 360],
+      "parameters": {
+        "pollTimes": {
+          "item": [{ "mode": "everyMinute" }]
+        },
+        "filters": {
+          "q": "to:info@nomadasdelpirineo.com (subject:booking OR subject:reserva OR subject:confirmacion OR subject:confirmation OR subject:reservation)"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_WITH_GMAIL_CREDENTIAL_ID",
+          "name": "Gmail - info@nomadasdelpirineo.com"
+        }
+      }
+    },
+    {
+      "id": "11111111-0002-0002-0002-000000000002",
+      "name": "Code - Parse Booking Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 360],
+      "parameters": {
+        "jsCode": "// Extract text from email (strip HTML tags)\nconst emailHtml = $input.item.json.body?.html || '';\nconst emailText = $input.item.json.body?.text || '';\nconst subject = $input.item.json.subject || '';\nconst from = $input.item.json.from?.value?.[0]?.address || '';\nconst receivedAt = $input.item.json.date || new Date().toISOString();\n\n// Use plain text first, fallback to stripped HTML\nconst raw = emailText || emailHtml.replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ');\n\n// Helper: try multiple regex patterns, return first match\nfunction pick(text, patterns) {\n  for (const p of patterns) {\n    const m = text.match(p);\n    if (m) return (m[1] || m[0]).trim().replace(/\\s+/g, ' ');\n  }\n  return '';\n}\n\n// Guest name\nconst guestName = pick(raw, [\n  /(?:Guest|Hu[eé]sped|Cliente|Nombre del hu[eé]sped)[:\\s]+([A-Za-z\\u00C0-\\u024F\\s]{2,50})(?:\\n|,|<|\\|)/i,\n  /(?:Name|Nombre)[:\\s]+([A-Za-z\\u00C0-\\u024F\\s]{2,50})(?:\\n|,|<)/i,\n  /(?:Dear|Estimado\\/a)[\\s]+([A-Za-z\\u00C0-\\u024F\\s]{2,40})[,!]/i,\n]);\n\n// Check-in date\nconst checkIn = pick(raw, [\n  /(?:Check[- ]?in|Llegada|Arrival|Entrada|Inicio)[:\\s]+([0-9]{1,2}[\\/-][0-9]{1,2}[\\/-][0-9]{2,4})/i,\n  /(?:Check[- ]?in|Llegada|Arrival|Entrada)[:\\s]+([A-Za-z]+ [0-9]{1,2},? [0-9]{4})/i,\n  /(?:Check[- ]?in|Llegada|Arrival|Entrada)[:\\s]+([0-9]{4}-[0-9]{2}-[0-9]{2})/i,\n]);\n\n// Check-out date\nconst checkOut = pick(raw, [\n  /(?:Check[- ]?out|Salida|Departure|Fin)[:\\s]+([0-9]{1,2}[\\/-][0-9]{1,2}[\\/-][0-9]{2,4})/i,\n  /(?:Check[- ]?out|Salida|Departure|Fin)[:\\s]+([A-Za-z]+ [0-9]{1,2},? [0-9]{4})/i,\n  /(?:Check[- ]?out|Salida|Departure|Fin)[:\\s]+([0-9]{4}-[0-9]{2}-[0-9]{2})/i,\n]);\n\n// Number of guests\nconst numGuests = pick(raw, [\n  /(?:Guests?|Hu[eé]spedes?|Personas?|Adultos?|Viajeros?)[:\\s]+([0-9]+)/i,\n  /([0-9]+)\\s+(?:guests?|hu[eé]spedes?|personas?|adultos?)/i,\n]);\n\n// Phone number\nconst phone = pick(raw, [\n  /(?:Tel[eé]fono|Phone|M[oó]vil|Mobile|WhatsApp|Tel)[:\\s]+([+\\d][\\d\\s\\-().]{6,20})/i,\n  /([+]34[\\s\\-]?[6789][0-9\\s\\-]{8,14})/,\n  /([+][0-9]{1,3}[\\s\\-]?[0-9]{6,14})/,\n]);\n\n// Guest email\nconst guestEmail = pick(raw, [\n  /(?:Email|Correo|E-mail)[:\\s]+([a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,})/i,\n]) || from;\n\n// Accommodation type\nconst accommodation = pick(raw, [\n  /(?:Room|Habitaci[oó]n|Alojamiento|Property|Propiedad|Unit|Tipo)[:\\s]+([^\\n<,]{3,60}?)(?:\\n|,|<|\\||$)/i,\n  /(?:Cabana|Cabaña|Bungalow|Tienda|Tent|Suite)[^\\n,<]{0,40}/i,\n]);\n\n// Total amount\nconst total = pick(raw, [\n  /(?:Total|Importe total|Amount|Precio total)[:\\s]+([€$£¥]?\\s?[0-9]+[.,][0-9]{2}\\s?[€$£]?)/i,\n  /([€$£]\\s?[0-9]+[.,][0-9]{2})/,\n]);\n\n// Booking reference ID\nconst bookingId = pick(raw, [\n  /(?:Booking|Reservation|Reserva|Ref(?:erencia)?|ID|N[uú]mero)[.:\\s#]+([A-Z0-9\\-]{4,20})/i,\n  /(?:Confirmaci[oó]n|Confirm(?:ation)?)[.:\\s#]+([A-Z0-9\\-]{4,20})/i,\n]) || `NDP-${Date.now()}`;\n\nconst parsed = !!(guestName && checkIn && checkOut);\n\nreturn [{\n  json: {\n    bookingId,\n    receivedAt,\n    guestName: guestName || '(desconocido)',\n    checkIn,\n    checkOut,\n    numGuests: numGuests || '1',\n    phone,\n    guestEmail,\n    accommodation: accommodation || 'N/A',\n    total: total || 'N/A',\n    emailFrom: from,\n    emailSubject: subject,\n    parsed,\n    rawSnippet: raw.substring(0, 300),\n  },\n}];\n"
+      }
+    },
+    {
+      "id": "11111111-0003-0003-0003-000000000003",
+      "name": "IF - Parsed OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [720, 360],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "cond-parsed",
+              "leftValue": "={{ $json.parsed }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "11111111-0004-0004-0004-000000000004",
+      "name": "HTTP - Insert Row at Top",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [960, 240],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://sheets.googleapis.com/v4/spreadsheets/{{ $vars.SPREADSHEET_ID }}/batchUpdate",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleApi",
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "requests": [
+            {
+              "insertDimension": {
+                "range": {
+                  "sheetId": 0,
+                  "dimension": "ROWS",
+                  "startIndex": 1,
+                  "endIndex": 2
+                },
+                "inheritFromBefore": false
+              }
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_WITH_GOOGLE_CREDENTIAL_ID",
+          "name": "Google - Nómadas del Pirineo"
+        }
+      }
+    },
+    {
+      "id": "11111111-0005-0005-0005-000000000005",
+      "name": "Google Sheets - Write Booking",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [1200, 240],
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{ $vars.SPREADSHEET_ID }}",
+        "sheetName": {
+          "__rl": true,
+          "value": "Reservas",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "A": "={{ $('Code - Parse Booking Email').item.json.receivedAt }}",
+            "B": "={{ $('Code - Parse Booking Email').item.json.bookingId }}",
+            "C": "={{ $('Code - Parse Booking Email').item.json.guestName }}",
+            "D": "={{ $('Code - Parse Booking Email').item.json.phone }}",
+            "E": "={{ $('Code - Parse Booking Email').item.json.guestEmail }}",
+            "F": "={{ $('Code - Parse Booking Email').item.json.checkIn }}",
+            "G": "={{ $('Code - Parse Booking Email').item.json.checkOut }}",
+            "H": "={{ $('Code - Parse Booking Email').item.json.numGuests }}",
+            "I": "={{ $('Code - Parse Booking Email').item.json.accommodation }}",
+            "J": "={{ $('Code - Parse Booking Email').item.json.total }}",
+            "K": "={{ $('Code - Parse Booking Email').item.json.emailFrom }}",
+            "L": "={{ $('Code - Parse Booking Email').item.json.emailSubject }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            { "id": "A", "displayName": "Fecha Recepción", "required": false, "defaultMatch": false, "canBeUsedToMatch": true, "display": true, "type": "string" },
+            { "id": "B", "displayName": "ID Reserva", "required": false, "defaultMatch": false, "canBeUsedToMatch": true, "display": true, "type": "string" },
+            { "id": "C", "displayName": "Nombre Huésped", "required": false, "defaultMatch": false, "canBeUsedToMatch": true, "display": true, "type": "string" },
+            { "id": "D", "displayName": "Teléfono", "required": false, "defaultMatch": false, "canBeUsedToMatch": true, "display": true, "type": "string" },
+            { "id": "E", "displayName": "Email Huésped", "required": false, "defaultMatch": false, "canBeUsedToMatch": true, "display": true, "type": "string" },
+            { "id": "F", "displayName": "Entrada", "required": false, "defaultMatch": false, "canBeUsedToMatch": true, "display": true, "type": "string" },
+            { "id": "G", "displayName": "Salida", "required": false, "defaultMatch": false, "canBeUsedToMatch": true, "display": true, "type": "string" },
+            { "id": "H", "displayName": "Huéspedes", "required": false, "defaultMatch": false, "canBeUsedToMatch": true, "display": true, "type": "string" },
+            { "id": "I", "displayName": "Alojamiento", "required": false, "defaultMatch": false, "canBeUsedToMatch": true, "display": true, "type": "string" },
+            { "id": "J", "displayName": "Total", "required": false, "defaultMatch": false, "canBeUsedToMatch": true, "display": true, "type": "string" },
+            { "id": "K", "displayName": "Email Origen", "required": false, "defaultMatch": false, "canBeUsedToMatch": true, "display": true, "type": "string" },
+            { "id": "L", "displayName": "Asunto Email", "required": false, "defaultMatch": false, "canBeUsedToMatch": true, "display": true, "type": "string" }
+          ]
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_WITH_GOOGLE_CREDENTIAL_ID",
+          "name": "Google - Nómadas del Pirineo"
+        }
+      }
+    },
+    {
+      "id": "11111111-0006-0006-0006-000000000006",
+      "name": "Google Calendar - Create Event",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1,
+      "position": [1440, 240],
+      "parameters": {
+        "operation": "create",
+        "calendar": {
+          "__rl": true,
+          "value": "REPLACE_WITH_CALENDAR_ID",
+          "mode": "id"
+        },
+        "start": "={{ $('Code - Parse Booking Email').item.json.checkIn }}",
+        "end": "={{ $('Code - Parse Booking Email').item.json.checkOut }}",
+        "additionalFields": {
+          "summary": "=🏔️ Reserva: {{ $('Code - Parse Booking Email').item.json.guestName }}",
+          "description": "=ID Reserva: {{ $('Code - Parse Booking Email').item.json.bookingId }}\nHuésped: {{ $('Code - Parse Booking Email').item.json.guestName }}\nEntrada: {{ $('Code - Parse Booking Email').item.json.checkIn }}\nSalida: {{ $('Code - Parse Booking Email').item.json.checkOut }}\nHuéspedes: {{ $('Code - Parse Booking Email').item.json.numGuests }}\nAlojamiento: {{ $('Code - Parse Booking Email').item.json.accommodation }}\nTeléfono: {{ $('Code - Parse Booking Email').item.json.phone }}\nEmail: {{ $('Code - Parse Booking Email').item.json.guestEmail }}\nTotal: {{ $('Code - Parse Booking Email').item.json.total }}\n\nRecibido: {{ $('Code - Parse Booking Email').item.json.receivedAt }}",
+          "allday": true
+        }
+      },
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "REPLACE_WITH_GOOGLE_CREDENTIAL_ID",
+          "name": "Google - Nómadas del Pirineo"
+        }
+      }
+    },
+    {
+      "id": "11111111-0007-0007-0007-000000000007",
+      "name": "Gmail - Alert Unrecognized Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2,
+      "position": [960, 500],
+      "parameters": {
+        "operation": "sendEmail",
+        "toList": "info@nomadasdelpirineo.com",
+        "subject": "=⚠️ n8n: No se pudo procesar email de reserva - {{ $('Gmail - Watch Inbox').item.json.subject }}",
+        "message": "=<p>Se recibió un email que parece ser una reserva pero no se pudieron extraer los datos automáticamente.</p><p><strong>Asunto:</strong> {{ $('Gmail - Watch Inbox').item.json.subject }}<br><strong>De:</strong> {{ $('Gmail - Watch Inbox').item.json.from.value[0].address }}<br><strong>Fecha:</strong> {{ $('Gmail - Watch Inbox').item.json.date }}</p><p>Por favor, procesa esta reserva manualmente y añádela a la hoja de cálculo.</p><p>Vista previa del email:<br><code>{{ $('Code - Parse Booking Email').item.json.rawSnippet }}</code></p>",
+        "options": { "isHtml": true }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_WITH_GMAIL_CREDENTIAL_ID",
+          "name": "Gmail - info@nomadasdelpirineo.com"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Gmail - Watch Inbox": {
+      "main": [[{ "node": "Code - Parse Booking Email", "type": "main", "index": 0 }]]
+    },
+    "Code - Parse Booking Email": {
+      "main": [[{ "node": "IF - Parsed OK?", "type": "main", "index": 0 }]]
+    },
+    "IF - Parsed OK?": {
+      "main": [
+        [{ "node": "HTTP - Insert Row at Top", "type": "main", "index": 0 }],
+        [{ "node": "Gmail - Alert Unrecognized Email", "type": "main", "index": 0 }]
+      ]
+    },
+    "HTTP - Insert Row at Top": {
+      "main": [[{ "node": "Google Sheets - Write Booking", "type": "main", "index": 0 }]]
+    },
+    "Google Sheets - Write Booking": {
+      "main": [[{ "node": "Google Calendar - Create Event", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "instanceId": ""
+  },
+  "id": "workflow-booking-confirmation-01",
+  "tags": [{ "name": "nomadasdelpirineo" }, { "name": "booking" }]
+}
