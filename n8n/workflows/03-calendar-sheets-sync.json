@@ -1,0 +1,213 @@
+{
+  "name": "Nómadas del Pirineo — 03 · Calendario → sincronizar hora en Spreadsheet",
+  "nodes": [
+    {
+      "id": "03-node-01",
+      "name": "Schedule — Cada 15 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [240, 360],
+      "notes": "Comprueba si hay eventos del calendario modificados en los últimos 15 minutos y actualiza la hora en la hoja de cálculo",
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "cronExpression", "expression": "*/15 * * * *" }]
+        }
+      }
+    },
+    {
+      "id": "03-node-02",
+      "name": "Code — Timestamp hace 15 min",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 360],
+      "parameters": {
+        "jsCode": "const now = new Date();\nconst windowStart = new Date(now.getTime() - 15 * 60 * 1000); // 15 min atrás\nreturn [{\n  json: {\n    updatedMin: windowStart.toISOString(),\n    nowISO:     now.toISOString(),\n  },\n}];\n"
+      }
+    },
+    {
+      "id": "03-node-03",
+      "name": "HTTP — Eventos modificados recientemente",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [720, 360],
+      "notes": "Usa el parámetro updatedMin de la API de Google Calendar para obtener solo los eventos modificados en la ventana de 15 min",
+      "parameters": {
+        "method": "GET",
+        "url":    "=https://www.googleapis.com/calendar/v3/calendars/{{ encodeURIComponent($vars.CALENDAR_ID) }}/events",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleCalendarOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "updatedMin",    "value": "={{ $('Code — Timestamp hace 15 min').item.json.updatedMin }}" },
+            { "name": "singleEvents", "value": "true" },
+            { "name": "orderBy",      "value": "updated" },
+            { "name": "maxResults",   "value": "50" }
+          ]
+        }
+      },
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "REPLACE_WITH_GOOGLE_CREDENTIAL_ID",
+          "name": "Google — Nómadas del Pirineo"
+        }
+      }
+    },
+    {
+      "id": "03-node-04",
+      "name": "Code — Extraer eventos con hora modificada",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [960, 360],
+      "parameters": {
+        "jsCode": "const items = $input.item.json.items || [];\n\n// Solo procesar eventos que tengan hora (no eventos de día completo)\n// y que parezcan actividades de Nómadas del Pirineo\nconst KNOWN_KEYWORDS = ['ROJO','AZUL','AMARILLO','GRIS','MORADO','VERDEAGUA','VERDE AGUA','VERDE'];\n\nconst relevant = items.filter(ev => {\n  if (!ev.start?.dateTime) return false; // ignorar eventos sin hora\n  const titleUp = (ev.summary || '').toUpperCase();\n  return KNOWN_KEYWORDS.some(k => titleUp.includes(k));\n});\n\nif (relevant.length === 0) return [{ json: { hasChanges: false } }];\n\nreturn relevant.map(ev => {\n  const title = ev.summary || '';\n  const nameMatch = title.match(\n    /(?:ROJO|AZUL|AMARILLO|GRIS|MORADO|VERDE\\s*AGUA|VERDEAGUA|VERDE)\\s*[-–|]\\s*(.+?)(?:\\s*[|,]|\\s*$)/i\n  );\n  const guestName = nameMatch ? nameMatch[1].trim() : '';\n\n  const newTime = new Date(ev.start.dateTime).toLocaleTimeString('es-ES', {\n    hour:     '2-digit',\n    minute:   '2-digit',\n    timeZone: 'Europe/Madrid',\n  }) + 'h';\n\n  const dateOnly = new Intl.DateTimeFormat('en-CA', {\n    timeZone: 'Europe/Madrid',\n    year:  'numeric',\n    month: '2-digit',\n    day:   '2-digit',\n  }).format(new Date(ev.start.dateTime)); // YYYY-MM-DD\n\n  return {\n    json: {\n      hasChanges: true,\n      eventId:    ev.id,\n      guestName,\n      eventTitle: title,\n      newTime,\n      dateOnly,   // para cruzar con columna G (Fecha Actividad) en Sheets\n    },\n  };\n});\n"
+      }
+    },
+    {
+      "id": "03-node-05",
+      "name": "IF — ¿Hay cambios?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1200, 360],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "cond-changes",
+              "leftValue":  "={{ $json.hasChanges }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "03-node-06",
+      "name": "Google Sheets — Leer todas las reservas",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [1440, 240],
+      "parameters": {
+        "operation": "read",
+        "documentId": "={{ $vars.SPREADSHEET_ID }}",
+        "sheetName": { "__rl": true, "value": "Reservas", "mode": "name" },
+        "filtersUI":  {},
+        "options":    { "firstRowIsHeader": true }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_WITH_GOOGLE_CREDENTIAL_ID",
+          "name": "Google — Nómadas del Pirineo"
+        }
+      }
+    },
+    {
+      "id": "03-node-07",
+      "name": "Code — Encontrar fila y preparar actualización",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1680, 240],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Para cada evento modificado, busca la fila correspondiente en Sheets\n// Criterio de coincidencia: Nombre Cliente (col C) + Fecha Actividad (col G)\n\nconst sheetRows = $input.all().map(item => item.json);\n\n// Recuperar la lista de eventos modificados del nodo anterior\nconst changedEvents = $('Code — Extraer eventos con hora modificada')\n  .all()\n  .filter(i => i.json.hasChanges)\n  .map(i => i.json);\n\nconst updates = [];\n\nfor (const ev of changedEvents) {\n  // Normalizar nombre para comparación flexible\n  const evName = (ev.guestName || '').toLowerCase().trim();\n\n  // Buscar en Sheets por nombre + fecha (tolerante a variaciones de formato de fecha)\n  for (let i = 0; i < sheetRows.length; i++) {\n    const row = sheetRows[i];\n    const rowName = (row['Nombre Cliente'] || row['C'] || '').toLowerCase().trim();\n    const rowDate = (row['Fecha Actividad'] || row['G'] || '').trim();\n\n    const nameMatch = evName && rowName && rowName.includes(evName.split(' ')[0]);\n    const dateMatch = rowDate && ev.dateOnly && (\n      rowDate.includes(ev.dateOnly) ||\n      rowDate.replace(/\\//g, '-').includes(ev.dateOnly) ||\n      ev.dateOnly.includes(rowDate.replace(/\\//g, '-').replace(/^(\\d{2})-(\\d{2})-(\\d{4})$/, '$3-$2-$1'))\n    );\n\n    if (nameMatch && dateMatch) {\n      updates.push({\n        json: {\n          rowIndex:   i + 2,  // +2: fila 1 es encabezado, arrays 0-indexed\n          newTime:    ev.newTime,\n          guestName:  ev.guestName,\n          eventTitle: ev.eventTitle,\n          matched:    true,\n        },\n      });\n      break;\n    }\n  }\n}\n\nif (updates.length === 0) {\n  return [{ json: { matched: false } }];\n}\n\nreturn updates;\n"
+      }
+    },
+    {
+      "id": "03-node-08",
+      "name": "IF — ¿Fila encontrada?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1920, 240],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "cond-matched",
+              "leftValue":  "={{ $json.matched }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "03-node-09",
+      "name": "Google Sheets — Actualizar Hora Actividad",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [2160, 140],
+      "notes": "Actualiza solo la columna H (Hora Actividad) de la fila encontrada",
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{ $vars.SPREADSHEET_ID }}",
+        "sheetName": { "__rl": true, "value": "Reservas", "mode": "name" },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "H": "={{ $json.newTime }}"
+          },
+          "matchingColumns": ["row_number"],
+          "schema": [
+            { "id": "H", "displayName": "Hora Actividad", "type": "string" }
+          ]
+        },
+        "options": {
+          "cellFormat": "USER_ENTERED"
+        }
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_WITH_GOOGLE_CREDENTIAL_ID",
+          "name": "Google — Nómadas del Pirineo"
+        }
+      }
+    },
+    {
+      "id": "03-node-10",
+      "name": "No hay cambios relevantes",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1200, 540],
+      "parameters": {}
+    },
+    {
+      "id": "03-node-11",
+      "name": "Sin coincidencia en Sheets",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [2160, 360],
+      "notes": "El evento del calendario no tiene una fila correspondiente en Sheets (p.ej. reserva añadida directamente al calendario sin pasar por email). Ignorar o añadir manualmente.",
+      "parameters": {}
+    }
+  ],
+  "connections": {
+    "Schedule — Cada 15 min":                   { "main": [[{ "node": "Code — Timestamp hace 15 min",                  "type": "main", "index": 0 }]] },
+    "Code — Timestamp hace 15 min":             { "main": [[{ "node": "HTTP — Eventos modificados recientemente",        "type": "main", "index": 0 }]] },
+    "HTTP — Eventos modificados recientemente": { "main": [[{ "node": "Code — Extraer eventos con hora modificada",      "type": "main", "index": 0 }]] },
+    "Code — Extraer eventos con hora modificada":{ "main": [[{ "node": "IF — ¿Hay cambios?",                            "type": "main", "index": 0 }]] },
+    "IF — ¿Hay cambios?": {
+      "main": [
+        [{ "node": "Google Sheets — Leer todas las reservas", "type": "main", "index": 0 }],
+        [{ "node": "No hay cambios relevantes",               "type": "main", "index": 0 }]
+      ]
+    },
+    "Google Sheets — Leer todas las reservas":    { "main": [[{ "node": "Code — Encontrar fila y preparar actualización","type": "main", "index": 0 }]] },
+    "Code — Encontrar fila y preparar actualización": { "main": [[{ "node": "IF — ¿Fila encontrada?",                   "type": "main", "index": 0 }]] },
+    "IF — ¿Fila encontrada?": {
+      "main": [
+        [{ "node": "Google Sheets — Actualizar Hora Actividad", "type": "main", "index": 0 }],
+        [{ "node": "Sin coincidencia en Sheets",                "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1", "saveManualExecutions": true },
+  "id": "ndp-workflow-03",
+  "tags": [{ "name": "nomadasdelpirineo" }, { "name": "sync" }]
+}
