@@ -1,201 +1,318 @@
-# n8n Booking Integration — Nómadas del Pirineo
+# n8n Booking Automation — Nómadas del Pirineo
 
-Two automated workflows that turn booking confirmation emails into calendar events, a spreadsheet database, and WhatsApp reminders.
-
----
-
-## Architecture
-
-```
-Gmail (info@) ──► Parse email ──► IF data OK?
-                                       │ YES
-                               ┌───────┴──────────────────┐
-                               ▼                          ▼
-                    Google Sheets             Google Calendar
-                  (row inserted at top)     (all-day event created)
-                               
-                                       │ NO
-                               Gmail alert to admin
-                               
-Schedule (daily 10:00) ──► Read Sheets ──► Filter tomorrow ──► WhatsApp
-```
+Automatización para [nomadasdelpirineo.com](https://nomadasdelpirineo.com) — deportes de aventura en el Pirineo Aragonés (Sobrarbe / Ordesa, Huesca).
 
 ---
 
-## Prerequisites
+## Arquitectura
 
-| Service | What you need |
+```
+Gmail (info@)
+  └─▶ 01 · Parsear email ──▶ Google Sheets  ◀──── 03 · Sincronizar hora
+                             (base de datos             (cada 15 min, opcional)
+                              de solicitudes)
+                                   ▲
+                                   │ (fuente de verdad de horario)
+                            Google Calendar
+                                   │
+                             02 · Recordatorio
+                                   └──▶ WhatsApp (día anterior 18:00h)
+```
+
+**Principio clave:** El **Google Calendar** es la fuente de verdad para el horario de cada actividad. El horario depende del clima y puede cambiar hasta el día anterior — por eso el WhatsApp lee el calendario, no la hoja de cálculo.
+
+---
+
+## Actividades y codificación de color
+
+El guía introduce cada reserva en el calendario con este código de color en el **título** del evento:
+
+| Color título | Color Google Cal | Actividad          | Precio aprox. | Edad mín. |
+|---|---|---|---|---|
+| `ROJO`       | Tomato 🔴        | Vía Ferrata        | 43–46 € / 37 € niño | 6 años |
+| `AZUL`       | Blueberry 🔵     | Barranquismo       | 46–53 € / 37 € niño | 6 años |
+| `AMARILLO`   | Banana 🟡        | Kayak              | 44 €                | —      |
+| `GRIS`       | Graphite ⚫      | Rafting            | 43 €                | —      |
+| `MORADO`     | Grape 🟣         | Barranco + Ferrata | 82 € / 65 € niño    | 10 años|
+| `VERDE`      | Basil 🟢         | Espeleología       | 46 € / 35 € niño    | 10 años|
+| `VERDEAGUA`  | Peacock 🩵       | Barranco Infantil  | —                   | 5 años |
+
+> El workflow detecta el tipo de experiencia por la palabra clave en el título del evento. El color del evento sirve como fallback si la palabra clave no está en el título.
+
+---
+
+## Formato obligatorio del evento de calendario
+
+Para que los workflows funcionen correctamente, cada evento debe seguir esta estructura:
+
+### Título
+```
+ROJO - Juan García
+AZUL - Familia Martínez
+VERDEAGUA - Laura Pérez
+```
+*(código de color en mayúsculas, guion, nombre del cliente)*
+
+### Hora de inicio
+La hora de encuentro real (p. ej. 9:00). **Esta es la hora que recibirá el cliente por WhatsApp.**
+Cuando el horario cambie por el tiempo, actualiza solo la hora del evento — el recordatorio ya usará la nueva hora.
+
+### Descripción del evento (campos reconocidos)
+```
++34649123456
+3 pax
+Punto de encuentro: Parking de Otal (si es diferente al punto por defecto)
+Notas: cliente con perro, llevar snack extra
+```
+
+- **Primera línea o formato `+34XXXXXXXXX`** → teléfono para WhatsApp *(obligatorio para que se envíe el recordatorio automático)*
+- **`X pax`** → número de participantes
+- **`Punto de encuentro: ...`** → sobreescribe el punto por defecto de la actividad
+- El resto de texto se guarda como notas
+
+---
+
+## Puntos de encuentro por defecto
+
+| Actividad | Punto de encuentro |
 |---|---|
-| n8n | Self-hosted or n8n Cloud (v1.0+) |
-| Gmail | OAuth2 app configured in Google Cloud Console |
-| Google Sheets | OAuth2 (same app) + a prepared spreadsheet |
-| Google Calendar | OAuth2 (same app) + calendar ID |
-| Twilio | Account with WhatsApp Sandbox or approved sender |
+| Vía Ferrata | Parking Barranco de Sorrosal, Broto *(varía según la ferrata)* |
+| Barranquismo | Oficina Nómadas del Pirineo — Av. de Pineta 7, Escalona |
+| Kayak | Embarcadero Embalse de Mediano, Aínsa |
+| Rafting | Oficina Nómadas del Pirineo — Av. de Pineta 7, Escalona |
+| Barranco + Ferrata | Oficina Nómadas del Pirineo — Av. de Pineta 7, Escalona |
+| Espeleología | Cueva de Tella — Tella-Sin, Huesca |
+| Barranco Infantil | Oficina Nómadas del Pirineo — Av. de Pineta 7, Escalona |
 
 ---
 
-## Step 1 — Google Cloud Console setup
+## Los 3 workflows
 
-1. Go to [console.cloud.google.com](https://console.cloud.google.com) → create a project named **Nomadas n8n**.
-2. Enable these APIs:
-   - Gmail API
-   - Google Sheets API
-   - Google Calendar API
-3. Create **OAuth 2.0 credentials** (Web Application type).
-4. Add your n8n instance URL as an authorized redirect URI:
-   `https://YOUR-N8N-DOMAIN/rest/oauth2-credential/callback`
-5. Download the client ID and secret.
+### 01 · Email → Spreadsheet
+**Propósito:** Registrar solicitudes de reserva que llegan por email a `info@nomadasdelpirineo.com`.
+
+**Flujo:**
+```
+Gmail trigger (cada minuto) → Parsear email → ¿Datos mínimos?
+                                                    │ SÍ → Insertar fila en posición 2 → Escribir en Sheets
+                                                    │ NO → Email de aviso al equipo
+```
+- Detecta automáticamente el tipo de experiencia por palabras clave en el asunto/cuerpo
+- El campo **Hora Actividad** queda vacío; lo rellena el workflow 03 cuando el guía crea/edita el evento de calendario
+
+### 02 · Calendario → WhatsApp recordatorio
+**Propósito:** Enviar un recordatorio por WhatsApp a cada cliente el día anterior a su actividad.
+
+**Flujo:**
+```
+Cada día a las 18:00 → Obtener eventos de mañana en el calendario
+  → Mapear a tipo de experiencia → ¿Tiene teléfono?
+       │ SÍ → WhatsApp con hora y qué traer (específico por actividad)
+       │ NO → Email de aviso al equipo para contactar manualmente
+```
+- La hora del mensaje viene **directamente del calendario** — si cambia, el recordatorio ya refleja la nueva hora
+- El mensaje incluye punto de encuentro y lista de qué traer, adaptados a cada actividad
+
+### 03 · Sincronizar hora del calendario a Spreadsheet *(opcional)*
+**Propósito:** Mantener la columna **Hora Actividad** del Spreadsheet actualizada cuando el guía modifica un evento de calendario.
+
+**Flujo:**
+```
+Cada 15 minutos → Consultar eventos modificados en los últimos 15 min
+  → ¿Hay eventos de actividades modificados?
+       │ SÍ → Leer Sheets → Buscar fila por nombre + fecha → Actualizar Hora Actividad
+       │ NO → Fin (no hace nada)
+```
 
 ---
 
-## Step 2 — Google Spreadsheet
+## Requisitos previos
 
-1. Create a new Google Spreadsheet named **Reservas - Nómadas del Pirineo**.
-2. Rename the first sheet tab to **Reservas**.
-3. Add these headers in row 1 (columns A–L):
-
-| A | B | C | D | E | F | G | H | I | J | K | L |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| Fecha Recepción | ID Reserva | Nombre Huésped | Teléfono | Email Huésped | Entrada | Salida | Huéspedes | Alojamiento | Total | Email Origen | Asunto Email |
-
-4. Copy the Spreadsheet ID from the URL:
-   `https://docs.google.com/spreadsheets/d/**SPREADSHEET_ID**/edit`
+| Servicio | Necesitas |
+|---|---|
+| n8n | Instancia propia o n8n Cloud (v1.0+) |
+| Gmail | OAuth2 configurado en Google Cloud Console |
+| Google Sheets | OAuth2 (mismo proyecto) |
+| Google Calendar | OAuth2 (mismo proyecto) |
+| Twilio | Cuenta con WhatsApp Sandbox o sender aprobado |
 
 ---
 
-## Step 3 — Twilio (WhatsApp)
+## Paso 1 — Google Cloud Console
 
-1. Create a Twilio account at [twilio.com](https://twilio.com).
-2. Go to **Messaging → Try it out → Send a WhatsApp message**.
-3. For production: request a WhatsApp Business Sender.
-4. Note your:
+1. Ir a [console.cloud.google.com](https://console.cloud.google.com) → crear proyecto **Nomadas n8n**.
+2. Activar las APIs:
+   - **Gmail API**
+   - **Google Sheets API**
+   - **Google Calendar API**
+3. Crear credenciales → **OAuth 2.0** (tipo: aplicación web).
+4. Añadir la URL de callback de n8n como redirect URI:
+   ```
+   https://TU-DOMINIO-N8N/rest/oauth2-credential/callback
+   ```
+5. Anotar el **Client ID** y **Client Secret**.
+
+---
+
+## Paso 2 — Google Spreadsheet
+
+1. Crear una hoja de cálculo llamada **Reservas - Nómadas del Pirineo**.
+2. Renombrar la primera pestaña a **`Reservas`**.
+3. Añadir estos encabezados en la fila 1 (columnas A–M):
+
+| A | B | C | D | E | F | G | H | I | J | K | L | M |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Fecha Solicitud | ID Reserva | Nombre Cliente | Teléfono | Email Cliente | Experiencia | Fecha Actividad | Hora Actividad | Participantes | Total | Estado | Notas | Email Origen |
+
+4. Copiar el **Spreadsheet ID** de la URL:
+   `https://docs.google.com/spreadsheets/d/**AQUÍ**/edit`
+
+---
+
+## Paso 3 — Twilio (WhatsApp)
+
+1. Crear cuenta en [twilio.com](https://twilio.com).
+2. Ir a **Messaging → Try it out → Send a WhatsApp message** para el sandbox de pruebas.
+3. Para producción: solicitar un **WhatsApp Business Sender**.
+4. Anotar:
    - Account SID
    - Auth Token
-   - WhatsApp-enabled number (format: `+14155238886`)
+   - Número habilitado para WhatsApp (formato: `+14155238886`)
 
 ---
 
-## Step 4 — n8n credentials
+## Paso 4 — Credenciales en n8n
 
-In n8n → Settings → Credentials, create:
+Ir a **n8n → Settings → Credentials** y crear:
 
-### Google OAuth2
-- Type: `Google OAuth2 API`
-- Name: `Google - Nómadas del Pirineo`
-- Scope: `https://mail.google.com/ https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/calendar`
-- Use the client ID + secret from Step 1
+**Google OAuth2 API**
+- Nombre: `Google — Nómadas del Pirineo`
+- Scopes: `https://mail.google.com/ https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/calendar`
 
-### Twilio
-- Type: `Twilio API`
-- Name: `Twilio - Nómadas del Pirineo`
-- Account SID + Auth Token from Step 3
+**Twilio API**
+- Nombre: `Twilio — Nómadas del Pirineo`
+- Account SID + Auth Token
 
 ---
 
-## Step 5 — Import workflows
+## Paso 5 — Variables de n8n
 
-1. In n8n → **Workflows → Import from file**.
-2. Import `01-booking-confirmation.json` and `02-whatsapp-reminder.json`.
+Ir a **n8n → Settings → Variables** y crear:
+
+| Variable | Valor |
+|---|---|
+| `SPREADSHEET_ID` | ID de tu hoja de cálculo (del paso 2) |
+| `CALENDAR_ID` | ID del calendario de actividades (en Google Calendar → configuración del calendario → `...@group.calendar.google.com`) |
 
 ---
 
-## Step 6 — Configure each workflow
+## Paso 6 — Importar y configurar los workflows
 
-### Workflow 01 — Booking Confirmation
+1. En n8n → **Workflows → Import from file**.
+2. Importar los tres archivos `.json` de la carpeta `workflows/`.
+3. En cada workflow, abrir los nodos y seleccionar las credenciales correctas (todos los `REPLACE_WITH_...` deben ser sustituidos).
 
-Open each node and replace placeholders:
-
-| Node | Field | Value |
+### Workflow 01 — nodos a configurar
+| Nodo | Campo | Valor |
 |---|---|---|
-| Gmail - Watch Inbox | Credential | Select `Gmail - info@nomadasdelpirineo.com` |
-| HTTP - Insert Row at Top | URL | Replace `{{ $vars.SPREADSHEET_ID }}` in n8n Variables or hardcode the ID |
-| HTTP - Insert Row at Top | Credential | Select `Google - Nómadas del Pirineo` |
-| Google Sheets - Write Booking | Document ID | Your Spreadsheet ID |
-| Google Sheets - Write Booking | Credential | Select `Google - Nómadas del Pirineo` |
-| Google Calendar - Create Event | Calendar | Select your booking calendar |
-| Gmail - Alert Unrecognized Email | Credential | Select `Gmail - info@nomadasdelpirineo.com` |
+| Gmail — Vigilar bandeja | Credential | `Gmail — info@nomadasdelpirineo.com` |
+| HTTP — Insertar fila | URL | usa la variable `$vars.SPREADSHEET_ID` *(ya configurada)* |
+| HTTP — Insertar fila | Credential | `Google — Nómadas del Pirineo` |
+| Google Sheets — Escribir reserva | Credential | `Google — Nómadas del Pirineo` |
+| Gmail — Avisar email no reconocido | Credential | `Gmail — info@nomadasdelpirineo.com` |
 
-**Set n8n variable** (Settings → Variables):
-- Name: `SPREADSHEET_ID`
-- Value: the ID from Step 2
-
-### Workflow 02 — WhatsApp Reminder
-
-| Node | Field | Value |
+### Workflow 02 — nodos a configurar
+| Nodo | Campo | Valor |
 |---|---|---|
-| Google Sheets - Read All Bookings | Document ID | Your Spreadsheet ID |
-| Google Sheets - Read All Bookings | Credential | Select `Google - Nómadas del Pirineo` |
-| Twilio - WhatsApp Reminder | From | `whatsapp:+YOUR_TWILIO_NUMBER` |
-| Twilio - WhatsApp Reminder | Credential | Select `Twilio - Nómadas del Pirineo` |
+| Google Calendar — Eventos de mañana | Calendar | ID del calendario (o usa `$vars.CALENDAR_ID`) |
+| Google Calendar — Eventos de mañana | Credential | `Google — Nómadas del Pirineo` |
+| Twilio — WhatsApp recordatorio | From | `whatsapp:+TU_NUMERO_TWILIO` |
+| Twilio — WhatsApp recordatorio | Credential | `Twilio — Nómadas del Pirineo` |
+| Gmail — Aviso sin teléfono | Credential | `Gmail — info@nomadasdelpirineo.com` |
+
+### Workflow 03 — nodos a configurar
+| Nodo | Campo | Valor |
+|---|---|---|
+| HTTP — Eventos modificados | Credential | `Google — Nómadas del Pirineo` |
+| Google Sheets — Leer todas las reservas | Credential | `Google — Nómadas del Pirineo` |
+| Google Sheets — Actualizar Hora Actividad | Credential | `Google — Nómadas del Pirineo` |
 
 ---
 
-## Step 7 — Test
+## Paso 7 — Pruebas
 
-1. **Test Workflow 01**: Send a test booking email to `info@nomadasdelpirineo.com` with subject containing "booking" or "reserva". Manually trigger the Gmail node and check that:
-   - A new row appears at the top of the Spreadsheet
-   - A calendar event is created for the stay dates
+### Probar Workflow 01
+1. Enviar un email de prueba a `info@nomadasdelpirineo.com` con asunto `Reserva ferrata - 15 julio` y cuerpo:
+   ```
+   Nombre: Juan García
+   Fecha: 15/07/2025
+   Personas: 2
+   Teléfono: +34649070336
+   ```
+2. Ejecutar manualmente el nodo **Gmail — Vigilar bandeja**.
+3. Verificar que aparece una nueva fila en la posición 2 de la hoja **Reservas**.
 
-2. **Test Workflow 02**: Manually trigger the Schedule node. If there is a booking with today's date as check-in, a WhatsApp message will be sent.
+### Probar Workflow 02
+1. Crear un evento de calendario para **mañana** con título `ROJO - Juan García` y descripción `+34649070336 / 2 pax`.
+2. Ejecutar manualmente el nodo **Schedule — Cada día 18:00**.
+3. Verificar que se recibe el WhatsApp en el número indicado.
 
-3. **Activate both workflows** with the toggle once tests pass.
+### Probar Workflow 03
+1. Modificar la hora de un evento de calendario existente.
+2. Ejecutar manualmente el nodo **Schedule — Cada 15 min**.
+3. Verificar que la columna H (Hora Actividad) se actualiza en la fila correspondiente de Sheets.
+
+### Activar los workflows
+Una vez superadas las pruebas, activar los tres workflows con el toggle de n8n.
 
 ---
 
-## Email parsing — supported formats
-
-The email parser handles booking confirmation formats from:
-- Direct bookings via your website contact form
-- Airbnb (guest name, dates, guests)
-- Booking.com confirmations
-- Manual emails in Spanish and English
-
-**Fields extracted:** Booking ID, Guest name, Check-in, Check-out, # guests, Phone, Email, Accommodation type, Total amount.
-
-If an email cannot be parsed (missing name or dates), Workflow 01 sends an alert to `info@nomadasdelpirineo.com` so you can add it manually.
-
----
-
-## WhatsApp message template
+## Mensaje de WhatsApp (ejemplo)
 
 ```
-¡Hola [Nombre]! 👋
+¡Hola Juan García! 👋
 
-Te recordamos que mañana es tu llegada a Nómadas del Pirineo 🏔️
+Te escribimos desde *Nómadas del Pirineo* para recordarte tu aventura de mañana.
 
-📅 Check-in: [Fecha entrada]
-📅 Check-out: [Fecha salida]
-🏠 Alojamiento: [Tipo]
-👥 Huéspedes: [Número]
+🧗 *Vía Ferrata* — martes, 15 de julio de 2025
 
-¡Estamos muy emocionados de recibirte! 🎉
+⏰ *Hora de encuentro:* 09:00h
+📍 *Punto de encuentro:*
+Parking del Barranco de Sorrosal — Broto (el guía confirma el punto exacto)
+👥 *Participantes:* 2
 
-Para cualquier consulta de última hora:
-📧 Info@nomadasdelpirineo.com
-🌐 www.nomadasdelpirineo.com
+🎒 *Qué traer:*
+• Ropa cómoda sin bolsillos laterales grandes
+• Zapatillas de deporte con suela antideslizante
+• Agua y algo de picar
+• (Casco y arnés incluidos)
 
-¡Hasta mañana! 🏕️
+Todo el material técnico está incluido. ¡Solo necesitas llegar con energía! ⚡
+
+Cualquier duda de última hora:
+📞 649 070 336
+📧 info@nomadasdelpirineo.com
+
+¡Hasta mañana! 🏔️
+— Equipo Nómadas del Pirineo
 ```
-
-To customize the message, edit the **Twilio - WhatsApp Reminder** node → `message` field.
 
 ---
 
-## Spreadsheet columns reference
+## Columnas de la hoja Reservas
 
-| Col | Header | Source |
+| Col | Encabezado | Fuente |
 |---|---|---|
-| A | Fecha Recepción | Email received timestamp |
-| B | ID Reserva | Booking reference or auto-generated |
-| C | Nombre Huésped | Parsed from email |
-| D | Teléfono | Parsed from email (used for WhatsApp) |
-| E | Email Huésped | Parsed from email |
-| F | Entrada | Check-in date |
-| G | Salida | Check-out date |
-| H | Huéspedes | Number of guests |
-| I | Alojamiento | Room/accommodation type |
-| J | Total | Total booking amount |
-| K | Email Origen | Sender address |
-| L | Asunto Email | Email subject line |
-
-Newest reservation always appears in **row 2** (just below headers).
+| A | Fecha Solicitud | Timestamp del email recibido |
+| B | ID Reserva | Extraído del email o auto-generado (`NDP-…`) |
+| C | Nombre Cliente | Extraído del email |
+| D | Teléfono | Extraído del email |
+| E | Email Cliente | Extraído del email |
+| F | Experiencia | Detectado por palabras clave del email |
+| G | Fecha Actividad | Extraída del email |
+| **H** | **Hora Actividad** | **Vacío al crear — actualizado por Workflow 03 desde el calendario** |
+| I | Participantes | Extraído del email |
+| J | Total | Extraído del email (si viene en la confirmación) |
+| K | Estado | `Pendiente` al crear; actualizable manualmente |
+| L | Notas | Mensaje libre del email |
+| M | Email Origen | Dirección del remitente |
