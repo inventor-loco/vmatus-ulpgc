@@ -88,17 +88,21 @@ Notas: cliente con perro, llevar snack extra
 
 ## Los 3 workflows
 
-### 01 · Email → Spreadsheet
-**Propósito:** Registrar solicitudes de reserva que llegan por email a `info@nomadasdelpirineo.com`.
+### 01 · Reserva mrplan → Spreadsheet
+**Propósito:** Registrar en la hoja de cálculo cada confirmación de reserva que envía el sistema de reservas online (mrplan.es / ruralgest.net) a `info@nomadasdelpirineo.com`.
+
+**Sistema de reservas:** mrplan.es — las confirmaciones llegan desde `reservas@ruralgest.net` con asunto `Reserva XXXX-XXXXXXX [XXXXXXX] (Proveedor)`.
 
 **Flujo:**
 ```
-Gmail trigger (cada minuto) → Parsear email → ¿Datos mínimos?
+Gmail trigger (from:reservas@ruralgest.net) → Parsear email mrplan → ¿Datos mínimos?
                                                     │ SÍ → Insertar fila en posición 2 → Escribir en Sheets
                                                     │ NO → Email de aviso al equipo
 ```
-- Detecta automáticamente el tipo de experiencia por palabras clave en el asunto/cuerpo
-- El campo **Hora Actividad** queda vacío; lo rellena el workflow 03 cuando el guía crea/edita el evento de calendario
+- El parser extrae de forma estructurada: nombre de actividad exacto, fecha, **hora contratada**, nombre/email/teléfono del cliente, número de participantes, importe total
+- El campo **Hora Actividad (H)** se pre-rellena con la hora del bono mrplan. Si el guía cambia la hora en el calendario, el Workflow 03 la actualiza
+- El **Estado** se guarda como `Confirmada` (la reserva ya viene pagada por TPV desde mrplan)
+- La columna **Notas (L)** almacena el nombre exacto de la actividad mrplan (p. ej. `Vía Ferrata del Bellós K2`)
 
 ### 02 · Calendario → WhatsApp recordatorio
 **Propósito:** Enviar un recordatorio por WhatsApp a cada cliente el día anterior a su actividad.
@@ -213,6 +217,8 @@ Ir a **n8n → Settings → Variables** y crear:
 3. En cada workflow, abrir los nodos y seleccionar las credenciales correctas (todos los `REPLACE_WITH_...` deben ser sustituidos).
 
 ### Workflow 01 — nodos a configurar
+El trigger escucha solo emails de `reservas@ruralgest.net` (sistema mrplan) — no hay que ajustar el filtro.
+
 | Nodo | Campo | Valor |
 |---|---|---|
 | Gmail — Vigilar bandeja | Credential | `Gmail — info@nomadasdelpirineo.com` |
@@ -313,6 +319,6 @@ Cualquier duda de última hora:
 | **H** | **Hora Actividad** | **Vacío al crear — actualizado por Workflow 03 desde el calendario** |
 | I | Participantes | Extraído del email |
 | J | Total | Extraído del email (si viene en la confirmación) |
-| K | Estado | `Pendiente` al crear; actualizable manualmente |
-| L | Notas | Mensaje libre del email |
+| K | Estado | `Confirmada` (reserva pagada por TPV vía mrplan) |
+| L | Notas | Nombre exacto de la actividad mrplan (p. ej. `Vía Ferrata del Bellós K2`) |
 | M | Email Origen | Dirección del remitente |
